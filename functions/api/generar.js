@@ -19,7 +19,7 @@ const MODELOS = [
 const MAX_CHARS = 900000;
 
 const REINTENTABLES = [429, 500, 502, 503, 504];
-const TAREAS = ["base", "nuevas", "examen", "cobertura"];
+const TAREAS = ["base", "nuevas", "examen", "cobertura", "formulas"];
 
 export async function onRequestPost(context) {
   const { request, env } = context;
@@ -160,6 +160,8 @@ export async function onRequestPost(context) {
     salida.preguntasNuevas = lista(resultado.preguntasNuevas);
   } else if (tarea === "examen") {
     salida.preguntasExamen = lista(resultado.preguntasExamen);
+  } else if (tarea === "formulas") {
+    salida.formulas = lista(resultado.formulas);
   } else {
     salida.cobertura = lista(resultado.cobertura);
   }
@@ -236,6 +238,20 @@ function construirPrompt(tarea, texto, materia, temario, desde, hasta, nombresPd
       "  úsalas; si no, determínala con tu conocimiento de la materia.",
       "- Si el examen tiene menos preguntas que " + desde + ", devuelve { \"preguntasExamen\": [] }.",
       "- Si solo existen algunas del rango, copia las que existan."
+    ];
+  } else if (tarea === "formulas") {
+    reglas = [
+      "Forma exacta del JSON:",
+      '{ "formulas": [ { "tema": "Cinemática", "nombre": "Velocidad media", "formula": "v = \\\\frac{d}{t}", "variables": "v: velocidad; d: distancia; t: tiempo", "uso": "una frase: cuándo se usa" } ] }',
+      "",
+      "Haz un FORMULARIO: extrae TODAS las fórmulas, ecuaciones, leyes, equivalencias de unidades y constantes",
+      "importantes del material (matemáticas, física, química), sin omitir ninguna, agrupadas por 'tema'",
+      "en el mismo orden en que aparecen. Si hay varios temas o unidades, recórrelos todos hasta el final.",
+      "- 'formula': en LaTeX SIN signos de dólar. Para fórmulas químicas usa \\mathrm{H_2SO_4} y para",
+      "  reacciones usa \\rightarrow, por ejemplo \\mathrm{2H_2 + O_2 \\rightarrow 2H_2O}.",
+      "- 'variables': qué significa cada símbolo, con sus unidades (texto corto, sin LaTeX complicado).",
+      "- 'uso': una sola frase corta.",
+      "- No inventes fórmulas que no estén en el material; si el material no trae ninguna, devuelve { \"formulas\": [] }."
     ];
   } else {
     reglas = [

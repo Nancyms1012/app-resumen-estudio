@@ -20,7 +20,8 @@ const loadingText = document.getElementById("loading-text");
 const errorBox = document.getElementById("error-box");
 const contenido = document.getElementById("contenido");
 const chkVision = document.getElementById("chk-vision");
-const MATERIAS_VISION = ["matematicas", "ciencias"]; // materias con fórmulas: visión activada por defecto
+const MATERIAS_VISION = ["matematicas", "ciencias"];
+const MATERIAS_FORMULAS = MATERIAS_VISION; // estas materias generan además el tab Fórmulas // materias con fórmulas: visión activada por defecto
 const MAX_BYTES_PDF = 15 * 1024 * 1024; // límite total de PDF enviados con visión
 
 const tabs = document.querySelectorAll(".tab");
@@ -261,13 +262,13 @@ function textoDeExamenes(texto) {
 
 // Genera el contenido en varias llamadas chicas (resumen, preguntas nuevas, preguntas del examen
 // por tandas y cobertura). Así cada respuesta cabe en el límite de la IA y no se corta.
-async function generarConIA(texto, materia, temario, pdfs) {
+async function generarConIA(texto, materia, temario, pdfs, conFormulas) {
   pdfs = pdfs || [];
-  const r = { resumen: "", puntos: [], flashcards: [], preguntasExamen: [], preguntasNuevas: [], cobertura: [], meta: null, avisos: [] };
+  const r = { resumen: "", puntos: [], flashcards: [], preguntasExamen: [], preguntasNuevas: [], cobertura: [], formulas: [], meta: null, avisos: [] };
   const examenTxt = textoDeExamenes(texto);
   const pdfsExamen = pdfs.filter(p => /pr[aá]ctica|examen|prueba|simulacro/i.test(p.nombre));
   const hayExamen = !!examenTxt || pdfsExamen.length > 0;
-  const pasos = 2 + (hayExamen ? 1 : 0) + (temario ? 1 : 0);
+  const pasos = 2 + (conFormulas ? 1 : 0) + (hayExamen ? 1 : 0) + (temario ? 1 : 0);
   let n = 0;
   const paso = (t) => mostrarCarga("🤖 Paso " + (++n) + " de " + pasos + ": " + t + "…");
 
@@ -289,6 +290,17 @@ async function generarConIA(texto, materia, temario, pdfs) {
     r.preguntasNuevas = x.preguntasNuevas || [];
   } catch (e) {
     r.avisos.push("No se pudieron crear las preguntas nuevas: " + e.message);
+  }
+
+  // 2b) Formulario (solo Matemáticas y Ciencias).
+  if (conFormulas) {
+    paso("armando el formulario de fórmulas");
+    try {
+      const x = await conReintento(() => llamarTarea({ tarea: "formulas", texto, materia, pdfs }));
+      r.formulas = x.formulas || [];
+    } catch (e) {
+      r.avisos.push("No se pudo armar el formulario de fórmulas: " + e.message);
+    }
   }
 
   // 3) Preguntas del examen, copiadas por tandas de 20.
@@ -394,7 +406,7 @@ btnGenerar.addEventListener("click", async () => {
     const temario = (temarioInput.value || "").trim();
 
     mostrarCarga("🤖 Generando resumen, flashcards y preguntas con IA…");
-    const resultado = await generarConIA(textoCombinado, materiaTexto, temario, pdfs);
+    const resultado = await generarConIA(textoCombinado, materiaTexto, temario, pdfs, MATERIAS_FORMULAS.includes(materiaValor));
 
     aplicarResultado(resultado);
     guardar(materiaValor, nombres, resultado);
@@ -478,6 +490,9 @@ function aplicarResultado(r) {
   // Cobertura del temario (solo si hay datos)
   renderCobertura(r.cobertura || []);
 
+  // Formulario de fórmulas (solo si hay datos)
+  renderFormulas(r.formulas || []);
+
   // Volver al primer tab
   tabs.forEach(t => t.classList.remove("active"));
   panels.forEach(p => p.classList.remove("active"));
@@ -490,6 +505,41 @@ function escapar(s) {
   d.textContent = String(s);
   return d.innerHTML;
 }
+
+// ===================================================================
+//  Fórmulas (Matemáticas y Ciencias)
+// ===================================================================
+let FORMULAS = [];
+function limpiarLatex(f) {
+  return String(f || "").trim().replace(/^\$+|\$+$/g, "").trim();
+}
+function renderFormulas(lista) {
+  FORMULAS = (lista || []).filter(f => f && f.formula).map(f => ({
+    tema: String(f.tema || "General"), nombre: String(f.nombre || ""), formula: limpiarLatex(f.formula),
+    variables: String(f.variables || ""), uso: String(f.uso || "")
+  }));
+  document.getElementById("tab-formulas").hidden = FORMULAS.length === 0;
+  pintarFormulas("");
+  const buscar = document.getElementById("formulas-buscar");
+  if (buscar) buscar.value = "";
+}
+function pintarFormulas(filtro) {
+  const cont = document.getElementById("formulas-cont");
+  const q = (filtro || "").trim().toLowerCase();
+  const visibles = FORMULAS.filter(f => !q || (f.tema + " " + f.nombre + " " + f.variables + " " + f.uso).toLowerCase().includes(q));
+  const porTema = {};
+  visibles.forEach(f => { (porTema[f.tema] = porTema[f.tema] || []).push(f); });
+  cont.innerHTML = Object.keys(porTema).map(tema =>
+    "<div class='card formulas-tema'><h3>" + escapar(tema) + "</h3>" +
+    porTema[tema].map(f =>
+      "<div class='formula-item'>" +
+        (f.nombre ? "<div class='formula-nombre'>" + escapar(f.nombre) + "</div>" : "") +
+        "<div class='formula-eq'>$$" + escapar(f.formula) + "$$</div>" +
+        (f.variables ? "<div class='formula-var'>" + escapar(f.variables) + "</div>" : "") +
+        (f.uso ? "<div class='formula-uso'>" + escapar(f.uso) + "</div>" : "") +
+      "</div>").join("") + "</div>").join("") || "<p class='hint'>Sin resultados.</p>";
+}
+document.getElementById("formulas-buscar").addEventListener("input", e => pintarFormulas(e.target.value));
 
 // ===================================================================
 //  Cobertura del temario

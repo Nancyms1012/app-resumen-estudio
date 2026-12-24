@@ -92,6 +92,7 @@
         <button class="tab" data-tab="puntos" role="tab">🔑 Puntos clave</button>
         <button class="tab" data-tab="flashcards" role="tab">🃏 Flashcards</button>
         <button class="tab" data-tab="preguntas" role="tab">❓ Preguntas</button>
+        <button class="tab" data-tab="formulas" role="tab" id="tab-formulas" hidden>🧮 Fórmulas</button>
         <button class="tab" data-tab="cobertura" role="tab" id="tab-cobertura" hidden>✅ Cobertura</button>
       </nav>
 
@@ -136,6 +137,14 @@
           <button id="quiz-reset" class="btn" type="button">Reiniciar</button>
         </div>
         <div id="quiz-result" class="quiz-result" hidden></div>
+      </section>
+
+      <!-- TAB: Fórmulas (Matemáticas y Ciencias) -->
+      <section class="panel" id="panel-formulas" role="tabpanel">
+        <h2>Fórmulas</h2>
+        <p class="hint">Formulario con las fórmulas del material, por tema. Escribe para buscar.</p>
+        <input type="search" id="formulas-buscar" class="formulas-buscar" placeholder="Buscar fórmula o tema…" />
+        <div id="formulas-cont"></div>
       </section>
 
       <!-- TAB: Cobertura -->

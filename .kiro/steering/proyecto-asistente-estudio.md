@@ -48,6 +48,9 @@ App web para que el hijo de Nancy estudie para exámenes (9° año, MEP/CONED). 
 ## Fórmulas (lectura con visión + KaTeX)
 Casilla "Leer los PDF con visión de la IA" (`#chk-vision`, activada sola en Matemáticas y Ciencias): los PDF no se extraen con pdf.js, se envían en base64 (`pdfs` en cada tarea, `inline_data` de Gemini, máx. ~15 MB en total) y Gemini los lee como imágenes. El prompt pide escribir las fórmulas en LaTeX entre `$...$`; el frontend las dibuja con KaTeX (CDN jsdelivr) usando un MutationObserver sobre `#contenido`. Para PDF más grandes: dividir por unidades. Los .docx/.txt siguen por texto.
 
+## Tab Fórmulas
+Solo en Matemáticas y Ciencias (`MATERIAS_FORMULAS`). Tarea `formulas` de `/api/generar`: lista `{tema, nombre, formula (LaTeX sin $), variables, uso}`; el frontend las agrupa por tema, las dibuja con KaTeX (`$$...$$`) y tiene buscador. Se guarda en el resultado (`formulas`), así que también sale desde la nube. El tab se oculta si no hay fórmulas.
+
 ## Estado y pendientes (al 16-sep-2026; punto 1 y 2 reescritos con este cambio, por confirmar con Nancy)
 1. Español y Cívica fallaban con HTTP 502 (Sociales sí funcionaba). Se subieron reintentos automáticos (commit f1ded85). NO está confirmado que ya funcionen. Si siguen fallando, pedir el mensaje exacto y considerar procesar por partes.
 2. Las preguntas "Del examen" salían solo 6-7 de 55. Se reforzó el prompt para copiar todas (commit 163ad22), pero Nancy no ha confirmado el resultado. Si sigue corto, generar las preguntas del examen en una llamada aparte.

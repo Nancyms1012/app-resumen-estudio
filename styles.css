@@ -454,3 +454,13 @@ body {
 }
 .nube-status.nube-ok { color: var(--verde); }
 .nube-status.nube-error { color: var(--rojo); }
+
+/* Tab Fórmulas */
+.formulas-buscar { width: 100%; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 10px; font: inherit; margin-bottom: 12px; }
+.formulas-tema h3 { margin: 0 0 8px; color: #1e40af; }
+.formula-item { padding: 10px 0; border-top: 1px solid #e2e8f0; }
+.formula-item:first-of-type { border-top: 0; }
+.formula-nombre { font-weight: 600; }
+.formula-eq { font-size: 1.15rem; overflow-x: auto; padding: 4px 0; }
+.formula-var, .formula-uso { color: #475569; font-size: 0.9rem; }
+.vision-opt { display: block; margin: 10px 0 4px; font-size: 0.9rem; color: #334155; }
