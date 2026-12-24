@@ -42,7 +42,10 @@ App web para que el hijo de Nancy estudie para exámenes (9° año, MEP/CONED). 
 - Si el error trae HTML (`<!DOCTYPE html>`), es respuesta de Google, no de la app.
 - Importante: la Function corta el texto en `MAX_CHARS`; la app avisa si se recortó.
 
-## Estado y pendientes (al 16-sep-2026)
+## Cambio grande (generación por tareas)
+`/api/generar` ya NO pide todo en una sola llamada (eso causaba 502 y que el examen saliera 6-7 de 55: no cabía en la salida). Ahora `app.js` (`generarConIA`) hace llamadas chicas con `tarea`: `base` (resumen + puntos + flashcards), `nuevas` (15-20 preguntas), `examen` (copia preguntas numeradas por tandas de 20 con `desde`/`hasta`, solo con los documentos cuyo nombre incluye práctica/examen/prueba/simulacro; repara huecos y avisa cuáles faltaron) y `cobertura` (solo si hay temario). Cada tarea reintenta; si una opcional falla, se muestra un aviso y lo demás se conserva. El prompt de `base` pide escribir fórmulas en texto. Si las fórmulas siguen sin salir, probablemente el PDF las trae como imagen (requiere visión/OCR).
+
+## Estado y pendientes (al 16-sep-2026; punto 1 y 2 reescritos con este cambio, por confirmar con Nancy)
 1. Español y Cívica fallaban con HTTP 502 (Sociales sí funcionaba). Se subieron reintentos automáticos (commit f1ded85). NO está confirmado que ya funcionen. Si siguen fallando, pedir el mensaje exacto y considerar procesar por partes.
 2. Las preguntas "Del examen" salían solo 6-7 de 55. Se reforzó el prompt para copiar todas (commit 163ad22), pero Nancy no ha confirmado el resultado. Si sigue corto, generar las preguntas del examen en una llamada aparte.
 3. Fórmulas de Matemáticas y Ciencias: Nancy cargó Ciencias y no las ve. Posibles causas: el prompt no pide fórmulas, o el PDF las trae como imagen (pdf.js solo extrae texto). Pendiente: que Nancy suba el PDF de Ciencias al repo para revisar si es texto o imagen. Si es imagen, usar Gemini con visión/OCR.

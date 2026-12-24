@@ -1,6 +1,7 @@
 // Cloudflare Pages Function: POST /api/generar
-// Recibe { texto, materia } y devuelve { resumen, puntos, flashcards, preguntas }
-// generados por Gemini. La API key vive como secreto GEMINI_API_KEY (nunca en el frontend).
+// Recibe { tarea, texto, materia, ... } y devuelve una PARTE del contenido generada por Gemini.
+// El contenido se pide en varias llamadas chicas (base, nuevas, examen, cobertura) para que cada
+// respuesta quepa en el límite de salida y no dé 502. La API key vive como secreto GEMINI_API_KEY (nunca en el frontend).
 
 // Modelos a intentar, en orden. Se usan con el prefijo "models/" (nombre completo
 // que devuelve la API). Si uno da error, se prueba el siguiente.
@@ -17,6 +18,9 @@ const MODELOS = [
 // ~416.000 caracteres) combinados con un examen de práctica.
 const MAX_CHARS = 900000;
 
+const REINTENTABLES = [429, 500, 502, 503, 504];
+const TAREAS = ["base", "nuevas", "examen", "cobertura"];
+
 export async function onRequestPost(context) {
   const { request, env } = context;
 
@@ -32,43 +36,39 @@ export async function onRequestPost(context) {
     return json({ error: "Cuerpo inválido. Se esperaba JSON." }, 400);
   }
 
+  const tarea = TAREAS.includes(body && body.tarea) ? body.tarea : "base";
   let texto = (body && body.texto ? String(body.texto) : "").trim();
   const materia = (body && body.materia ? String(body.materia) : "la materia").trim();
   let temario = (body && body.temario ? String(body.temario) : "").trim();
+  const desde = Math.max(1, parseInt(body && body.desde, 10) || 1);
+  const hasta = Math.max(desde, parseInt(body && body.hasta, 10) || desde + 19);
 
   if (!texto) {
     return json({ error: "No se recibió texto para procesar." }, 400);
   }
 
-  // Registramos cuánto texto recibimos y si hubo que recortarlo, para informar al usuario.
   const totalCaracteres = texto.length;
   let recortado = false;
   if (texto.length > MAX_CHARS) {
     texto = texto.slice(0, MAX_CHARS);
     recortado = true;
   }
-
-  // El temario (tabla de contenidos) es opcional; lo limitamos por si acaso.
   if (temario.length > 20000) temario = temario.slice(0, 20000);
 
-  const prompt = construirPrompt(texto, materia, temario);
+  const prompt = construirPrompt(tarea, texto, materia, temario, desde, hasta);
 
   const payload = {
     contents: [{ parts: [{ text: prompt }] }],
     generationConfig: {
-      temperature: 0.4,
+      temperature: tarea === "examen" ? 0.1 : 0.4,
       responseMimeType: "application/json",
-      // Límite de salida. Valores muy altos aumentan los errores 502 de Gemini,
-      // así que usamos un tope moderado pero suficiente.
       maxOutputTokens: 12000
     }
   };
 
-  // Intenta cada modelo en orden; usa el primero que responda bien.
-  // Los errores 500/502/503/429 de Gemini suelen ser temporales: reintentamos hasta 3 veces.
+  // Intenta cada modelo en orden; reintenta los errores temporales con espera creciente.
   let geminiResp = null;
   const detalles = [];
-  const REINTENTABLES = [429, 500, 502, 503, 504];
 
   outer:
   for (const modelo of MODELOS) {
@@ -86,15 +86,15 @@ export async function onRequestPost(context) {
           geminiResp = r;
           break outer;
         }
-        const cuerpo = (await r.text()).slice(0, 150).replace(/\s+/g, " ");
-        detalles.push(modelo.replace("models/", "") + " intento " + intento +
-          " → HTTP " + r.status);
-        // Si es un error temporal, esperamos un poco y reintentamos el mismo modelo.
+        await r.text();
+        detalles.push(modelo.replace("models/", "") + " intento " + intento + " → HTTP " + r.status);
         if (REINTENTABLES.includes(r.status) && intento < 3) {
-          await new Promise(res => setTimeout(res, 800 * intento));
+          // 429 (límite por minuto) necesita esperar más que un 502.
+          const espera = (r.status === 429 ? 5000 : 800) * intento;
+          await new Promise(res => setTimeout(res, espera));
           continue;
         }
-        break; // error no reintentable: pasamos al siguiente modelo
+        break;
       } catch (e) {
         detalles.push(modelo.replace("models/", "") + " intento " + intento + " → " + e.message);
         if (intento < 3) {
@@ -113,16 +113,9 @@ export async function onRequestPost(context) {
   }
 
   const data = await geminiResp.json();
-  const textoGenerado =
-    data &&
-    data.candidates &&
-    data.candidates[0] &&
-    data.candidates[0].content &&
-    data.candidates[0].content.parts &&
-    data.candidates[0].content.parts[0] &&
-    data.candidates[0].content.parts[0].text;
-
-  const finishReason = data && data.candidates && data.candidates[0] && data.candidates[0].finishReason;
+  const cand = data && data.candidates && data.candidates[0];
+  const textoGenerado = cand && cand.content && cand.content.parts && cand.content.parts[0] && cand.content.parts[0].text;
+  const finishReason = cand && cand.finishReason;
 
   if (!textoGenerado) {
     let motivo = "Gemini no devolvió contenido utilizable.";
@@ -136,7 +129,6 @@ export async function onRequestPost(context) {
   try {
     resultado = JSON.parse(textoGenerado);
   } catch {
-    // Por si el modelo envolviera el JSON en texto adicional, intentamos rescatarlo.
     const match = textoGenerado.match(/\{[\s\S]*\}/);
     if (match) {
       try { resultado = JSON.parse(match[0]); } catch { /* cae abajo */ }
@@ -145,105 +137,103 @@ export async function onRequestPost(context) {
 
   if (!resultado) {
     let motivo = "No se pudo interpretar la respuesta de la IA.";
-    if (finishReason === "MAX_TOKENS") {
-      motivo += " La respuesta se cortó por ser muy larga. Intenta con menos material.";
-    }
+    if (finishReason === "MAX_TOKENS") motivo += " La respuesta se cortó por ser muy larga.";
     return json({ error: motivo }, 502);
   }
 
-  // Normaliza la estructura para el frontend.
-  const salida = {
-    resumen: typeof resultado.resumen === "string" ? resultado.resumen : "",
-    puntos: Array.isArray(resultado.puntos) ? resultado.puntos : [],
-    flashcards: Array.isArray(resultado.flashcards) ? resultado.flashcards : [],
-    preguntasExamen: Array.isArray(resultado.preguntasExamen) ? resultado.preguntasExamen : [],
-    preguntasNuevas: Array.isArray(resultado.preguntasNuevas) ? resultado.preguntasNuevas : [],
-    cobertura: Array.isArray(resultado.cobertura) ? resultado.cobertura : [],
-    // Compatibilidad: si el modelo usara el campo viejo 'preguntas', lo tratamos como nuevas.
-    _preguntasLegacy: Array.isArray(resultado.preguntas) ? resultado.preguntas : []
-  };
-  if (salida.preguntasNuevas.length === 0 && salida._preguntasLegacy.length > 0) {
-    salida.preguntasNuevas = salida._preguntasLegacy;
+  const lista = (x) => (Array.isArray(x) ? x : []);
+  const salida = { tarea: tarea };
+  if (tarea === "base") {
+    salida.resumen = typeof resultado.resumen === "string" ? resultado.resumen : "";
+    salida.puntos = lista(resultado.puntos);
+    salida.flashcards = lista(resultado.flashcards);
+  } else if (tarea === "nuevas") {
+    salida.preguntasNuevas = lista(resultado.preguntasNuevas);
+  } else if (tarea === "examen") {
+    salida.preguntasExamen = lista(resultado.preguntasExamen);
+  } else {
+    salida.cobertura = lista(resultado.cobertura);
   }
-  delete salida._preguntasLegacy;
-
-  // Info para que la app pueda avisar cuánto texto se procesó y si se recortó.
   salida.meta = {
     totalCaracteres: totalCaracteres,
     caracteresProcesados: recortado ? MAX_CHARS : totalCaracteres,
     recortado: recortado
   };
-
   return json(salida, 200);
 }
 
-function construirPrompt(texto, materia, temario) {
-  const hayTemario = temario && temario.length > 0;
-  return [
+const REGLA_PREGUNTA =
+  '{ "texto": "enunciado", "opciones": ["op A","op B","op C"], "correcta": 0 }';
+
+function construirPrompt(tarea, texto, materia, temario, desde, hasta) {
+  const intro = [
     "Eres un profesor experto que ayuda a estudiantes de secundaria de Costa Rica",
     "a estudiar para un examen. La materia es: " + materia + ".",
-    "A partir del SIGUIENTE MATERIAL DE ESTUDIO, genera contenido de repaso EN ESPAÑOL.",
-    "",
-    "Devuelve ÚNICAMENTE un objeto JSON válido (sin texto adicional, sin markdown) con esta forma exacta:",
-    "{",
-    '  "resumen": "string con un resumen extenso y completo, en varios párrafos",',
-    '  "puntos": [ { "titulo": "string", "items": ["string", "string"] } ],',
-    '  "flashcards": [ { "q": "pregunta corta", "a": "respuesta corta" } ],',
-    '  "preguntasExamen": [ { "texto": "enunciado", "opciones": ["op A","op B","op C"], "correcta": 0 } ],',
-    '  "preguntasNuevas": [ { "texto": "enunciado", "opciones": ["op A","op B","op C"], "correcta": 0 } ],',
-    '  "cobertura": [ { "tema": "string", "estado": "cubierto|parcial|no", "nota": "breve justificación" } ]',
-    "}",
-    "",
-    "Reglas de EXTENSIÓN (muy importante: el resumen debe ser proporcional al tamaño del material):",
-    "- 'resumen': debe ser COMPLETO y cubrir TODO el material de principio a fin, no solo el inicio.",
-    "  Si el material está dividido en unidades o temas, recórrelos TODOS en orden. Escribe un",
-    "  párrafo (o varios) por cada unidad/tema importante. Para un documento largo (p. ej. una",
-    "  antología de más de 100 páginas) el resumen debe tener AL MENOS 8 a 15 párrafos.",
-    "  Puedes usar subtítulos dentro del texto (por ejemplo 'UNIDAD 1: ...') seguidos de su explicación.",
-    "- 'puntos': entre 10 y 18 bloques temáticos (uno por cada tema relevante del material),",
-    "  cada uno con 3 a 6 items. Cubre TODAS las unidades/temas, no solo las primeras.",
-    "- 'flashcards': entre 15 y 25 tarjetas de pregunta/respuesta, repartidas por todo el material.",
-    "- 'correcta' es el índice (0, 1 o 2) de la opción correcta.",
-    "- Usa un lenguaje claro y apropiado para estudiantes de noveno año.",
-    "- Básate SOLO en el material dado; no inventes datos que no estén relacionados.",
-    "- Es OBLIGATORIO cubrir también los temas que aparecen al FINAL del material.",
-    "- El material puede incluir VARIOS documentos (marcados con '===== DOCUMENTO: ... =====').",
-    "",
-    "Sobre las DOS listas de preguntas:",
-    "- 'preguntasExamen': si en el material hay un EXAMEN o PRÁCTICA con preguntas, debes COPIAR",
-    "  ABSOLUTAMENTE TODAS Y CADA UNA de esas preguntas, SIN OMITIR NINGUNA y SIN RESUMIR.",
-    "  Recorre el examen de la primera a la última pregunta (por ejemplo, si el examen tiene 55",
-    "  preguntas numeradas del 1 al 55, tu lista 'preguntasExamen' debe tener las 55 completas).",
-    "  Copia cada una TAL CUAL (mismo enunciado y mismas opciones, en el mismo orden).",
-    "  NO tomes solo una muestra ni selecciones algunas: son TODAS obligatoriamente.",
-    "  Determina la opción 'correcta' usando la información del material (muchos exámenes incluyen",
-    "  sus respuestas). Si no hay ningún examen con preguntas en el material, deja 'preguntasExamen'",
-    "  como lista vacía [].",
-    "- 'preguntasNuevas': crea entre 15 y 20 preguntas NUEVAS de selección única con exactamente",
-    "  3 opciones. Deben IMITAR el estilo, formato y dificultad de las del examen (enunciado con",
-    "  texto/esquema para leer y opciones A/B/C tipo MEP), pero SIN repetir las de 'preguntasExamen'.",
-    "  Cubre distintos temas del material. Si no hay examen de referencia, igual crea 15-20 preguntas",
-    "  de buena calidad basadas en el contenido.",
-    "",
-    "Sobre 'cobertura' (comparación con la tabla de contenidos):",
-    hayTemario
-      ? [
-          "- Se te entrega una TABLA DE CONTENIDOS (temario) más abajo. Extrae de ella la lista de",
-          "  temas/subtemas y, para CADA UNO, determina si está presente en el MATERIAL DE ESTUDIO:",
-          "    * 'cubierto': el tema aparece bien desarrollado/explicado en el material.",
-          "    * 'parcial': el tema solo se menciona o se toca superficialmente.",
-          "    * 'no': el tema no aparece en el material.",
-          "  En 'nota' pon una justificación muy breve (una frase). Incluye TODOS los temas del temario,",
-          "  respetando su orden y redacción. Devuelve la lista completa en 'cobertura'."
-        ].join("\n")
-      : "- No se entregó tabla de contenidos: deja 'cobertura' como lista vacía [].",
-    "",
-    "MATERIAL DE ESTUDIO:",
-    '"""',
-    texto,
-    '"""',
-    hayTemario ? "\nTABLA DE CONTENIDOS (temario a comparar):\n\"\"\"\n" + temario + "\n\"\"\"" : ""
-  ].join("\n");
+    "Trabaja SOLO con el material entregado al final, en ESPAÑOL.",
+    "Devuelve ÚNICAMENTE un objeto JSON válido (sin texto adicional, sin markdown)."
+  ];
+  let reglas;
+
+  if (tarea === "base") {
+    reglas = [
+      "Forma exacta del JSON:",
+      "{",
+      '  "resumen": "string con un resumen extenso y completo, en varios párrafos",',
+      '  "puntos": [ { "titulo": "string", "items": ["string", "string"] } ],',
+      '  "flashcards": [ { "q": "pregunta corta", "a": "respuesta corta" } ]',
+      "}",
+      "",
+      "- 'resumen': COMPLETO, de principio a fin del material. Si hay unidades o temas, recórrelos TODOS",
+      "  en orden, con subtítulos (por ejemplo 'UNIDAD 1: ...') y un párrafo (o varios) por cada uno.",
+      "  Para un documento largo (más de 100 páginas) debe tener AL MENOS 8 a 15 párrafos.",
+      "- 'puntos': entre 10 y 18 bloques temáticos, cada uno con 3 a 6 items. Cubre TODAS las unidades.",
+      "- 'flashcards': entre 15 y 25 tarjetas repartidas por todo el material.",
+      "- Si el material trae FÓRMULAS, ecuaciones o definiciones matemáticas/científicas, inclúyelas",
+      "  escritas en texto en el resumen y en los puntos (por ejemplo 'Área del círculo = π × r²').",
+      "- Cubre también los temas del FINAL del material.",
+      "- El material puede incluir VARIOS documentos (marcados con '===== DOCUMENTO: ... =====').",
+      "- Lenguaje claro y apropiado para noveno año."
+    ];
+  } else if (tarea === "nuevas") {
+    reglas = [
+      "Forma exacta del JSON:",
+      '{ "preguntasNuevas": [ ' + REGLA_PREGUNTA + " ] }",
+      "",
+      "- Crea entre 15 y 20 preguntas NUEVAS de selección única con exactamente 3 opciones.",
+      "- 'correcta' es el índice (0, 1 o 2) de la opción correcta.",
+      "- Imita el estilo, formato y dificultad de un examen MEP (enunciado con texto o esquema para",
+      "  leer y opciones A/B/C). Si el material incluye un examen de práctica, no repitas sus preguntas.",
+      "- Cubre distintos temas de TODO el material."
+    ];
+  } else if (tarea === "examen") {
+    reglas = [
+      "Forma exacta del JSON:",
+      '{ "preguntasExamen": [ { "numero": 1, "texto": "enunciado", "opciones": ["op A","op B","op C"], "correcta": 0 } ] }',
+      "",
+      "El material es un EXAMEN o PRÁCTICA con preguntas numeradas.",
+      "- Copia las preguntas numeradas de la " + desde + " a la " + hasta + " (inclusive), TODAS, sin omitir ninguna",
+      "  y sin resumir. Copia cada una TAL CUAL: mismo enunciado y mismas opciones, en el mismo orden.",
+      "- 'numero' es el número de la pregunta en el examen.",
+      "- 'correcta' es el índice (0, 1 o 2) de la opción correcta. Si el material trae las respuestas,",
+      "  úsalas; si no, determínala con tu conocimiento de la materia.",
+      "- Si el examen tiene menos preguntas que " + desde + ", devuelve { \"preguntasExamen\": [] }.",
+      "- Si solo existen algunas del rango, copia las que existan."
+    ];
+  } else {
+    reglas = [
+      "Forma exacta del JSON:",
+      '{ "cobertura": [ { "tema": "string", "estado": "cubierto|parcial|no", "nota": "breve justificación" } ] }',
+      "",
+      "Se te entrega una TABLA DE CONTENIDOS (temario) después del material. Extrae sus temas/subtemas y,",
+      "para CADA UNO, determina si está presente en el MATERIAL DE ESTUDIO:",
+      "  'cubierto': aparece bien desarrollado. 'parcial': solo se menciona. 'no': no aparece.",
+      "En 'nota' una justificación de una frase. Incluye TODOS los temas, en su orden y redacción."
+    ];
+  }
+
+  const partes = intro.concat([""], reglas, ["", "MATERIAL DE ESTUDIO:", '"""', texto, '"""']);
+  if (tarea === "cobertura") partes.push('\nTABLA DE CONTENIDOS (temario a comparar):\n"""\n' + temario + '\n"""');
+  return partes.join("\n");
 }
 
 function json(obj, status) {

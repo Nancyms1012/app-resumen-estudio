@@ -181,11 +181,12 @@ async function extraerTexto(file) {
 // ===================================================================
 //  Llamada a la Function que usa Gemini
 // ===================================================================
-async function generarConIA(texto, materia, temario) {
+// Una llamada a la Function (una "tarea" chica). Lanza Error con el motivo real si falla.
+async function llamarTarea(cuerpo) {
   const resp = await fetch("/api/generar", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ texto, materia, temario: temario || "" })
+    body: JSON.stringify(cuerpo)
   });
 
   // Leemos como texto primero para poder mostrar el motivo real aunque no sea JSON.
@@ -196,18 +197,118 @@ async function generarConIA(texto, materia, temario) {
   if (!resp.ok) {
     let msg = data.error || ("Error al generar (HTTP " + resp.status + ").");
     if (data.detalle) msg += " (" + data.detalle + ")";
-    // Si la respuesta es una página HTML (error de Google), no la volcamos entera.
     else if (!data.error) {
       msg = "La IA está sobrecargada en este momento (error " + resp.status +
         "). Espera unos segundos e intenta de nuevo.";
     }
     throw new Error(msg);
   }
-  if (!data || (!data.resumen && !data.puntos && !data.preguntasNuevas)) {
-    throw new Error("La IA devolvió una respuesta vacía o incompleta. " +
-      "Puede ser por un documento muy grande o un límite de tiempo. Intenta con menos material.");
-  }
   return data;
+}
+
+// Reintenta una vez más (con pausa) si la IA falló por sobrecarga temporal.
+async function conReintento(fn) {
+  try { return await fn(); }
+  catch (e) {
+    await new Promise(r => setTimeout(r, 4000));
+    return await fn();
+  }
+}
+
+// Devuelve solo los documentos que parecen un examen o práctica (por el nombre del archivo).
+function textoDeExamenes(texto) {
+  const re = /===== DOCUMENTO: (.*?) =====\n/g;
+  const marcas = [];
+  let m;
+  while ((m = re.exec(texto))) marcas.push({ nombre: m[1], ini: m.index });
+  const out = [];
+  marcas.forEach((d, i) => {
+    const fin = i + 1 < marcas.length ? marcas[i + 1].ini : texto.length;
+    if (/pr[aá]ctica|examen|prueba|simulacro/i.test(d.nombre)) out.push(texto.slice(d.ini, fin));
+  });
+  return out.join("\n\n");
+}
+
+// Genera el contenido en varias llamadas chicas (resumen, preguntas nuevas, preguntas del examen
+// por tandas y cobertura). Así cada respuesta cabe en el límite de la IA y no se corta.
+async function generarConIA(texto, materia, temario) {
+  const r = { resumen: "", puntos: [], flashcards: [], preguntasExamen: [], preguntasNuevas: [], cobertura: [], meta: null, avisos: [] };
+  const examenTxt = textoDeExamenes(texto);
+  const pasos = 2 + (examenTxt ? 1 : 0) + (temario ? 1 : 0);
+  let n = 0;
+  const paso = (t) => mostrarCarga("🤖 Paso " + (++n) + " de " + pasos + ": " + t + "…");
+
+  // 1) Resumen, puntos clave y flashcards (obligatorio).
+  paso("generando resumen, puntos clave y flashcards");
+  const base = await conReintento(() => llamarTarea({ tarea: "base", texto, materia }));
+  r.resumen = base.resumen || "";
+  r.puntos = base.puntos || [];
+  r.flashcards = base.flashcards || [];
+  r.meta = base.meta || null;
+  if (!r.resumen && !r.puntos.length) {
+    throw new Error("La IA devolvió una respuesta vacía o incompleta. Intenta de nuevo o con menos material.");
+  }
+
+  // 2) Preguntas nuevas de práctica.
+  paso("creando preguntas nuevas de práctica");
+  try {
+    const x = await conReintento(() => llamarTarea({ tarea: "nuevas", texto, materia }));
+    r.preguntasNuevas = x.preguntasNuevas || [];
+  } catch (e) {
+    r.avisos.push("No se pudieron crear las preguntas nuevas: " + e.message);
+  }
+
+  // 3) Preguntas del examen, copiadas por tandas de 20.
+  if (examenTxt) {
+    paso("copiando las preguntas del examen");
+    const porNumero = {};
+    let maxNum = 0;
+    const pedir = async (desde, hasta) => {
+      const x = await conReintento(() => llamarTarea({ tarea: "examen", texto: examenTxt, materia, desde, hasta }));
+      let ultimo = 0;
+      (x.preguntasExamen || []).forEach(p => {
+        const num = parseInt(p.numero, 10);
+        if (!num || !p.texto) return;
+        porNumero[num] = p;
+        ultimo = Math.max(ultimo, num);
+      });
+      maxNum = Math.max(maxNum, ultimo);
+      return ultimo;
+    };
+    try {
+      for (let desde = 1; desde <= 120; desde += 20) {
+        mostrarCarga("🤖 Paso " + n + " de " + pasos + ": copiando preguntas del examen (" + desde + " a " + (desde + 19) + ")…");
+        const ultimo = await pedir(desde, desde + 19);
+        if (ultimo < desde + 19) break; // llegó al final del examen
+      }
+      // Repara huecos: pide otra vez las preguntas que faltaron en el medio.
+      const faltan = [];
+      for (let i = 1; i <= maxNum; i++) if (!porNumero[i]) faltan.push(i);
+      if (faltan.length) {
+        const desde = faltan[0], hasta = faltan[faltan.length - 1];
+        mostrarCarga("🤖 Paso " + n + " de " + pasos + ": completando preguntas del examen que faltaron…");
+        await pedir(desde, hasta);
+      }
+      const aun = [];
+      for (let i = 1; i <= maxNum; i++) if (!porNumero[i]) aun.push(i);
+      if (aun.length) r.avisos.push("Del examen faltaron las preguntas: " + aun.join(", ") + ".");
+    } catch (e) {
+      r.avisos.push("No se pudieron copiar todas las preguntas del examen: " + e.message);
+    }
+    r.preguntasExamen = Object.keys(porNumero).map(Number).sort((a, b) => a - b).map(k => porNumero[k]);
+  }
+
+  // 4) Cobertura del temario.
+  if (temario) {
+    paso("comparando con el temario");
+    try {
+      const x = await conReintento(() => llamarTarea({ tarea: "cobertura", texto, materia, temario }));
+      r.cobertura = x.cobertura || [];
+    } catch (e) {
+      r.avisos.push("No se pudo comparar con el temario: " + e.message);
+    }
+  }
+  return r;
 }
 
 // ===================================================================
@@ -271,6 +372,7 @@ btnGenerar.addEventListener("click", async () => {
     const nExamen = (resultado.preguntasExamen || []).length;
     const nNuevas = (resultado.preguntasNuevas || []).length;
     estado += " · Preguntas: " + nExamen + " del examen + " + nNuevas + " nuevas.";
+    if ((resultado.avisos || []).length) estado += " ⚠ " + resultado.avisos.join(" ");
     fileStatus.textContent = estado;
 
     ocultarCarga();
