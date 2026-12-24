@@ -42,11 +42,12 @@ export async function onRequestPost(context) {
   let temario = (body && body.temario ? String(body.temario) : "").trim();
   const desde = Math.max(1, parseInt(body && body.desde, 10) || 1);
   const hasta = Math.max(desde, parseInt(body && body.hasta, 10) || desde + 19);
+  const cantidad = String(body && body.cantidad ? body.cantidad : "15 a 20").replace(/[^0-9a ]/g, "").slice(0, 12) || "15 a 20";
 
   // PDF adjuntos para que la IA los lea con visión (fórmulas, tablas, dibujos).
   const pdfs = (Array.isArray(body && body.pdfs) ? body.pdfs : [])
     .filter(p => p && typeof p.data === "string" && p.data.length > 100)
-    .slice(0, 6);
+    .slice(0, 8);
   const bytesPdf = pdfs.reduce((a, p) => a + p.data.length, 0);
   if (bytesPdf > 27000000) {
     return json({ error: "Los PDF pesan demasiado para leerlos con visión (máximo ~20 MB en total). Divide el PDF por unidades." }, 413);
@@ -64,7 +65,7 @@ export async function onRequestPost(context) {
   }
   if (temario.length > 20000) temario = temario.slice(0, 20000);
 
-  const prompt = construirPrompt(tarea, texto, materia, temario, desde, hasta, pdfs.map(p => String(p.nombre || "documento.pdf")));
+  const prompt = construirPrompt(tarea, texto, materia, temario, desde, hasta, cantidad, pdfs.map(p => String(p.nombre || "documento.pdf")));
 
   const payload = {
     contents: [{ parts: [{ text: prompt }].concat(pdfs.map(p => ({ inline_data: { mime_type: "application/pdf", data: p.data } }))) }],
@@ -176,7 +177,7 @@ export async function onRequestPost(context) {
 const REGLA_PREGUNTA =
   '{ "texto": "enunciado", "opciones": ["op A","op B","op C"], "correcta": 0 }';
 
-function construirPrompt(tarea, texto, materia, temario, desde, hasta, nombresPdf) {
+function construirPrompt(tarea, texto, materia, temario, desde, hasta, cantidad, nombresPdf) {
   const intro = [
     "Eres un profesor experto que ayuda a estudiantes de secundaria de Costa Rica",
     "a estudiar para un examen. La materia es: " + materia + ".",
@@ -219,7 +220,7 @@ function construirPrompt(tarea, texto, materia, temario, desde, hasta, nombresPd
       "Forma exacta del JSON:",
       '{ "preguntasNuevas": [ ' + REGLA_PREGUNTA + " ] }",
       "",
-      "- Crea entre 15 y 20 preguntas NUEVAS de selección única con exactamente 3 opciones.",
+      "- Crea entre " + cantidad.replace(" a ", " y ") + " preguntas NUEVAS de selección única con exactamente 3 opciones.",
       "- 'correcta' es el índice (0, 1 o 2) de la opción correcta.",
       "- Imita el estilo, formato y dificultad de un examen MEP (enunciado con texto o esquema para",
       "  leer y opciones A/B/C). Si el material incluye un examen de práctica, no repitas sus preguntas.",

@@ -22,7 +22,7 @@ const contenido = document.getElementById("contenido");
 const chkVision = document.getElementById("chk-vision");
 const MATERIAS_VISION = ["matematicas", "ciencias"];
 const MATERIAS_FORMULAS = MATERIAS_VISION; // estas materias generan además el tab Fórmulas // materias con fórmulas: visión activada por defecto
-const MAX_BYTES_PDF = 15 * 1024 * 1024; // límite total de PDF enviados con visión
+const MAX_BYTES_PDF = 15 * 1024 * 1024; // límite por archivo PDF leído con visión
 
 const tabs = document.querySelectorAll(".tab");
 const panels = document.querySelectorAll(".panel");
@@ -260,83 +260,164 @@ function textoDeExamenes(texto) {
   return out.join("\n\n");
 }
 
-// Genera el contenido en varias llamadas chicas (resumen, preguntas nuevas, preguntas del examen
-// por tandas y cobertura). Así cada respuesta cabe en el límite de la IA y no se corta.
-async function generarConIA(texto, materia, temario, pdfs, conFormulas) {
-  pdfs = pdfs || [];
+const RE_EXAMEN = /pr[aá]ctica|examen|prueba|simulacro/i;
+const MAX_BYTES_LOTE = 12 * 1024 * 1024;   // peso máximo de PDF por llamada a la IA (con varios archivos se hacen lotes)
+const MAX_ARCHIVOS_LOTE = 5;
+
+// Une los PDF en lotes de ~12 MB / 5 archivos para que cada llamada a la IA sea manejable.
+function armarLotes(files, textoCombinado) {
+  const lotes = [];
+  if (textoCombinado) lotes.push({ texto: textoCombinado, files: [] });
+  let cur = [], peso = 0;
+  files.forEach(f => {
+    if (cur.length && (peso + f.size > MAX_BYTES_LOTE || cur.length >= MAX_ARCHIVOS_LOTE)) {
+      lotes.push({ texto: "", files: cur }); cur = []; peso = 0;
+    }
+    cur.push(f); peso += f.size;
+  });
+  if (cur.length) lotes.push({ texto: "", files: cur });
+  return lotes;
+}
+async function pdfsDeLote(files) {
+  const out = [];
+  for (const f of files) out.push({ nombre: f.name, data: await archivoABase64(f) });
+  return out;
+}
+const rangoEstado = { cubierto: 2, parcial: 1, no: 0 };
+function normEstado(e) {
+  const s = String(e || "").toLowerCase();
+  return s.startsWith("cub") ? "cubierto" : s.startsWith("par") ? "parcial" : "no";
+}
+
+// Genera el contenido en varias llamadas chicas (resumen, preguntas nuevas, fórmulas, preguntas del
+// examen por tandas y cobertura). Con muchos archivos se procesa por lotes y se juntan los resultados.
+async function generarConIA(lotes, materia, temario, conFormulas, examenPdfs) {
   const r = { resumen: "", puntos: [], flashcards: [], preguntasExamen: [], preguntasNuevas: [], cobertura: [], formulas: [], meta: null, avisos: [] };
-  const examenTxt = textoDeExamenes(texto);
-  const pdfsExamen = pdfs.filter(p => /pr[aá]ctica|examen|prueba|simulacro/i.test(p.nombre));
-  const hayExamen = !!examenTxt || pdfsExamen.length > 0;
-  const pasos = 2 + (conFormulas ? 1 : 0) + (hayExamen ? 1 : 0) + (temario ? 1 : 0);
-  let n = 0;
-  const paso = (t) => mostrarCarga("🤖 Paso " + (++n) + " de " + pasos + ": " + t + "…");
+  const multi = lotes.length > 1;
+  const examenTxt = lotes.map(l => textoDeExamenes(l.texto)).filter(Boolean).join("\n\n");
+  const hayExamen = !!examenTxt || examenPdfs.length > 0;
+  const porLote = 2 + (conFormulas ? 1 : 0) + (temario ? 1 : 0);
+  const pasos = porLote * lotes.length + (hayExamen ? 1 : 0);
+  let n = 0, exitos = 0;
+  const paso = (t, etiqueta) => mostrarCarga("🤖 Paso " + (++n) + " de " + pasos + (etiqueta || "") + ": " + t + "…");
+  const cobMap = {}, formVistas = new Set();
+  let totalChars = 0;
 
-  // 1) Resumen, puntos clave y flashcards (obligatorio).
-  paso("generando resumen, puntos clave y flashcards");
-  const base = await conReintento(() => llamarTarea({ tarea: "base", texto, materia, pdfs }));
-  r.resumen = base.resumen || "";
-  r.puntos = base.puntos || [];
-  r.flashcards = base.flashcards || [];
-  r.meta = base.meta || null;
-  if (!r.resumen && !r.puntos.length) {
-    throw new Error("La IA devolvió una respuesta vacía o incompleta. Intenta de nuevo o con menos material.");
-  }
-
-  // 2) Preguntas nuevas de práctica.
-  paso("creando preguntas nuevas de práctica");
-  try {
-    const x = await conReintento(() => llamarTarea({ tarea: "nuevas", texto, materia, pdfs }));
-    r.preguntasNuevas = x.preguntasNuevas || [];
-  } catch (e) {
-    r.avisos.push("No se pudieron crear las preguntas nuevas: " + e.message);
-  }
-
-  // 2b) Formulario (solo Matemáticas y Ciencias).
-  if (conFormulas) {
-    paso("armando el formulario de fórmulas");
+  for (let i = 0; i < lotes.length; i++) {
+    const lote = lotes[i];
+    const et = multi ? " (lote " + (i + 1) + " de " + lotes.length + ")" : "";
+    const nombresLote = lote.files.map(f => f.name);
+    let pdfs;
     try {
-      const x = await conReintento(() => llamarTarea({ tarea: "formulas", texto, materia, pdfs }));
-      r.formulas = x.formulas || [];
-      if (!r.formulas.length) {
-        r.avisos.push("La IA no encontró fórmulas en el material" +
-          (pdfs.length ? "." : ". Si tu PDF trae las fórmulas como imagen, marca \"Leer los PDF con visión de la IA\" y genera de nuevo."));
-      }
+      pdfs = await pdfsDeLote(lote.files);
     } catch (e) {
-      r.avisos.push("No se pudo armar el formulario de fórmulas: " + e.message);
+      r.avisos.push("No se pudo leer un lote de archivos: " + e.message);
+      n += porLote;
+      continue;
+    }
+    const texto = lote.texto;
+    const cuerpo = (t, extra) => Object.assign({ tarea: t, texto, materia, pdfs }, extra || {});
+
+    // 1) Resumen, puntos clave y flashcards.
+    paso("generando resumen, puntos clave y flashcards", et);
+    try {
+      const base = await conReintento(() => llamarTarea(cuerpo("base")));
+      if (!base.resumen && !(base.puntos || []).length) throw new Error("respuesta vacía de la IA");
+      const cab = multi && nombresLote.length ? "ARCHIVOS: " + nombresLote.join(", ").toUpperCase().slice(0, 80) + "\n\n" : "";
+      r.resumen += (r.resumen ? "\n\n" : "") + cab + (base.resumen || "");
+      r.puntos = r.puntos.concat(base.puntos || []);
+      r.flashcards = r.flashcards.concat(base.flashcards || []);
+      if (base.meta) totalChars += base.meta.totalCaracteres || 0;
+      exitos++;
+    } catch (e) {
+      r.avisos.push("Falló el resumen" + et + ": " + e.message);
+    }
+
+    // 2) Preguntas nuevas de práctica.
+    paso("creando preguntas nuevas de práctica", et);
+    try {
+      const x = await conReintento(() => llamarTarea(cuerpo("nuevas", { cantidad: multi ? "8 a 10" : "15 a 20" })));
+      r.preguntasNuevas = r.preguntasNuevas.concat(x.preguntasNuevas || []);
+    } catch (e) {
+      r.avisos.push("No se pudieron crear las preguntas nuevas" + et + ": " + e.message);
+    }
+
+    // 2b) Formulario (solo Matemáticas y Ciencias).
+    if (conFormulas) {
+      paso("armando el formulario de fórmulas", et);
+      try {
+        const x = await conReintento(() => llamarTarea(cuerpo("formulas")));
+        (x.formulas || []).forEach(f => {
+          const k = limpiarLatex(f.formula).replace(/\s+/g, "");
+          if (k && !formVistas.has(k)) { formVistas.add(k); r.formulas.push(f); }
+        });
+      } catch (e) {
+        r.avisos.push("No se pudo armar el formulario de fórmulas" + et + ": " + e.message);
+      }
+    }
+
+    // 4) Cobertura del temario (por lote; al final se queda el mejor estado de cada tema).
+    if (temario) {
+      paso("comparando con el temario", et);
+      try {
+        const x = await conReintento(() => llamarTarea(cuerpo("cobertura", { temario })));
+        (x.cobertura || []).forEach(c => {
+          if (!c || !c.tema) return;
+          const k = String(c.tema).trim().toLowerCase();
+          const est = normEstado(c.estado);
+          if (!cobMap[k] || rangoEstado[est] > rangoEstado[normEstado(cobMap[k].estado)]) cobMap[k] = c;
+          else if (!cobMap[k].orden) cobMap[k].orden = 1;
+        });
+        if (!r.cobertura.length) r.cobertura = (x.cobertura || []).filter(c => c && c.tema); // conserva el orden del temario
+      } catch (e) {
+        r.avisos.push("No se pudo comparar con el temario" + et + ": " + e.message);
+      }
     }
   }
+
+  if (exitos === 0) {
+    throw new Error("La IA no pudo generar el resumen. " + (r.avisos[0] || "Intenta de nuevo o con menos archivos."));
+  }
+  if (r.cobertura.length) {
+    r.cobertura = r.cobertura.map(c => cobMap[String(c.tema).trim().toLowerCase()] || c);
+  }
+  if (conFormulas && !r.formulas.length) {
+    r.avisos.push("La IA no encontró fórmulas en el material" +
+      (lotes.some(l => l.files.length) ? "." : ". Si tu PDF trae las fórmulas como imagen, marca \"Leer los PDF con visión de la IA\" y genera de nuevo."));
+  }
+  r.meta = { totalCaracteres: totalChars, caracteresProcesados: totalChars, recortado: false };
 
   // 3) Preguntas del examen, copiadas por tandas de 20.
   if (hayExamen) {
     paso("copiando las preguntas del examen");
     const porNumero = {};
     let maxNum = 0;
-    const pedir = async (desde, hasta) => {
-      const x = await conReintento(() => llamarTarea({ tarea: "examen", texto: examenTxt, materia, desde, hasta, pdfs: pdfsExamen }));
-      let ultimo = 0;
-      (x.preguntasExamen || []).forEach(p => {
-        const num = parseInt(p.numero, 10);
-        if (!num || !p.texto) return;
-        porNumero[num] = p;
-        ultimo = Math.max(ultimo, num);
-      });
-      maxNum = Math.max(maxNum, ultimo);
-      return ultimo;
-    };
     try {
+      const pesoExamen = examenPdfs.reduce((a, f) => a + f.size, 0);
+      if (pesoExamen > 18 * 1024 * 1024) throw new Error("los PDF del examen pesan " + (pesoExamen / 1048576).toFixed(1) + " MB (máximo 18 MB)");
+      const pdfsExamen = await pdfsDeLote(examenPdfs);
+      const pedir = async (desde, hasta) => {
+        const x = await conReintento(() => llamarTarea({ tarea: "examen", texto: examenTxt, materia, desde, hasta, pdfs: pdfsExamen }));
+        let ultimo = 0;
+        (x.preguntasExamen || []).forEach(p => {
+          const num = parseInt(p.numero, 10);
+          if (!num || !p.texto) return;
+          porNumero[num] = p;
+          ultimo = Math.max(ultimo, num);
+        });
+        maxNum = Math.max(maxNum, ultimo);
+        return ultimo;
+      };
       for (let desde = 1; desde <= 120; desde += 20) {
         mostrarCarga("🤖 Paso " + n + " de " + pasos + ": copiando preguntas del examen (" + desde + " a " + (desde + 19) + ")…");
         const ultimo = await pedir(desde, desde + 19);
         if (ultimo < desde + 19) break; // llegó al final del examen
       }
-      // Repara huecos: pide otra vez las preguntas que faltaron en el medio.
       const faltan = [];
       for (let i = 1; i <= maxNum; i++) if (!porNumero[i]) faltan.push(i);
       if (faltan.length) {
-        const desde = faltan[0], hasta = faltan[faltan.length - 1];
         mostrarCarga("🤖 Paso " + n + " de " + pasos + ": completando preguntas del examen que faltaron…");
-        await pedir(desde, hasta);
+        await pedir(faltan[0], faltan[faltan.length - 1]);
       }
       const aun = [];
       for (let i = 1; i <= maxNum; i++) if (!porNumero[i]) aun.push(i);
@@ -345,17 +426,6 @@ async function generarConIA(texto, materia, temario, pdfs, conFormulas) {
       r.avisos.push("No se pudieron copiar todas las preguntas del examen: " + e.message);
     }
     r.preguntasExamen = Object.keys(porNumero).map(Number).sort((a, b) => a - b).map(k => porNumero[k]);
-  }
-
-  // 4) Cobertura del temario.
-  if (temario) {
-    paso("comparando con el temario");
-    try {
-      const x = await conReintento(() => llamarTarea({ tarea: "cobertura", texto, materia, temario, pdfs }));
-      r.cobertura = x.cobertura || [];
-    } catch (e) {
-      r.avisos.push("No se pudo comparar con el temario: " + e.message);
-    }
   }
   return r;
 }
@@ -378,39 +448,39 @@ btnGenerar.addEventListener("click", async () => {
     btnGenerar.disabled = true;
     contenido.style.display = "none";
 
-    // Extrae y combina el texto de todos los archivos.
+    // Separa: PDF para leer con visión (se envían por lotes) y el resto, que se lee como texto.
     const partes = [];
-    const pdfs = []; // PDF que se envían como archivo para que la IA los lea con visión
-    let bytesPdf = 0;
+    const pdfFiles = [];
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
-      mostrarCarga("📖 Leyendo archivo " + (i + 1) + " de " + files.length + ": " + f.name + "…");
       if (chkVision.checked && f.name.toLowerCase().endsWith(".pdf")) {
-        bytesPdf += f.size;
-        if (bytesPdf > MAX_BYTES_PDF) {
-          throw new Error("Los PDF pesan " + (bytesPdf / 1048576).toFixed(1) + " MB y con visión el máximo es 15 MB en total. " +
-            "Divide el PDF por unidades (o desmarca la lectura con visión, pero entonces las fórmulas pueden no salir).");
+        if (f.size > MAX_BYTES_PDF) {
+          throw new Error("«" + f.name + "» pesa " + (f.size / 1048576).toFixed(1) + " MB y con visión el máximo por archivo es 15 MB. " +
+            "Divídelo por unidades.");
         }
-        pdfs.push({ nombre: f.name, data: await archivoABase64(f) });
+        pdfFiles.push(f);
         continue;
       }
+      mostrarCarga("📖 Leyendo archivo " + (i + 1) + " de " + files.length + ": " + f.name + "…");
       const t = await extraerTexto(f);
       if (t && t.trim().length >= 20) {
         partes.push("===== DOCUMENTO: " + f.name + " =====\n" + t.trim());
       }
     }
 
-    if (partes.length === 0 && pdfs.length === 0) {
+    if (partes.length === 0 && pdfFiles.length === 0) {
       throw new Error("No se pudo extraer texto de los archivos (¿son PDF escaneados como imagen? Marca \"Leer los PDF con visión de la IA\").");
     }
 
     const textoCombinado = partes.join("\n\n");
     const nombres = files.map(f => f.name).join(", ");
+    const lotes = armarLotes(pdfFiles, textoCombinado);
+    const examenPdfs = pdfFiles.filter(f => RE_EXAMEN.test(f.name));
 
     const temario = (temarioInput.value || "").trim();
 
-    mostrarCarga("🤖 Generando resumen, flashcards y preguntas con IA…");
-    const resultado = await generarConIA(textoCombinado, materiaTexto, temario, pdfs, MATERIAS_FORMULAS.includes(materiaValor));
+    mostrarCarga("🤖 Generando con IA…");
+    const resultado = await generarConIA(lotes, materiaTexto, temario, MATERIAS_FORMULAS.includes(materiaValor), examenPdfs);
 
     aplicarResultado(resultado);
     guardar(materiaValor, nombres, resultado);
@@ -418,7 +488,7 @@ btnGenerar.addEventListener("click", async () => {
     ultimoNombreArchivo = nombres;
 
     let estado = "✅ Generado a partir de: " + nombres;
-    if (pdfs.length) estado += " · " + pdfs.length + " PDF leído(s) con visión de la IA (fórmulas incluidas).";
+    if (pdfFiles.length) estado += " · " + pdfFiles.length + " PDF leído(s) con visión de la IA" + (lotes.length > 1 ? " en " + lotes.length + " lotes" : "") + ".";
     if (resultado.meta && resultado.meta.totalCaracteres > 0) {
       const m = resultado.meta;
       const procesados = (m.caracteresProcesados || 0).toLocaleString("es-CR");
