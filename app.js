@@ -298,6 +298,10 @@ async function generarConIA(texto, materia, temario, pdfs, conFormulas) {
     try {
       const x = await conReintento(() => llamarTarea({ tarea: "formulas", texto, materia, pdfs }));
       r.formulas = x.formulas || [];
+      if (!r.formulas.length) {
+        r.avisos.push("La IA no encontró fórmulas en el material" +
+          (pdfs.length ? "." : ". Si tu PDF trae las fórmulas como imagen, marca \"Leer los PDF con visión de la IA\" y genera de nuevo."));
+      }
     } catch (e) {
       r.avisos.push("No se pudo armar el formulario de fórmulas: " + e.message);
     }
