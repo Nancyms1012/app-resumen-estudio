@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Asistente de Estudio</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -38,6 +39,11 @@
         <button id="btn-agregar" class="btn" type="button">➕ Agregar archivo(s)</button>
         <button id="btn-generar" class="btn btn-primary">✨ Generar</button>
       </div>
+      <label class="vision-opt">
+        <input type="checkbox" id="chk-vision" />
+        🔬 <strong>Leer los PDF con visión de la IA</strong> (para fórmulas, tablas y dibujos).
+        Se activa solo en Matemáticas y Ciencias. Es más lento y los PDF no deben pasar de ~15 MB en total.
+      </label>
       <ul id="file-list" class="file-list"></ul>
       <p id="file-status" class="file-status"></p>
 
@@ -149,6 +155,8 @@
   <!-- Librerías para leer PDF y Word en el navegador -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

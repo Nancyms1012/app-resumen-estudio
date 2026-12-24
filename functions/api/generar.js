@@ -43,7 +43,16 @@ export async function onRequestPost(context) {
   const desde = Math.max(1, parseInt(body && body.desde, 10) || 1);
   const hasta = Math.max(desde, parseInt(body && body.hasta, 10) || desde + 19);
 
-  if (!texto) {
+  // PDF adjuntos para que la IA los lea con visión (fórmulas, tablas, dibujos).
+  const pdfs = (Array.isArray(body && body.pdfs) ? body.pdfs : [])
+    .filter(p => p && typeof p.data === "string" && p.data.length > 100)
+    .slice(0, 6);
+  const bytesPdf = pdfs.reduce((a, p) => a + p.data.length, 0);
+  if (bytesPdf > 27000000) {
+    return json({ error: "Los PDF pesan demasiado para leerlos con visión (máximo ~20 MB en total). Divide el PDF por unidades." }, 413);
+  }
+
+  if (!texto && pdfs.length === 0) {
     return json({ error: "No se recibió texto para procesar." }, 400);
   }
 
@@ -55,10 +64,10 @@ export async function onRequestPost(context) {
   }
   if (temario.length > 20000) temario = temario.slice(0, 20000);
 
-  const prompt = construirPrompt(tarea, texto, materia, temario, desde, hasta);
+  const prompt = construirPrompt(tarea, texto, materia, temario, desde, hasta, pdfs.map(p => String(p.nombre || "documento.pdf")));
 
   const payload = {
-    contents: [{ parts: [{ text: prompt }] }],
+    contents: [{ parts: [{ text: prompt }].concat(pdfs.map(p => ({ inline_data: { mime_type: "application/pdf", data: p.data } }))) }],
     generationConfig: {
       temperature: tarea === "examen" ? 0.1 : 0.4,
       responseMimeType: "application/json",
@@ -165,13 +174,22 @@ export async function onRequestPost(context) {
 const REGLA_PREGUNTA =
   '{ "texto": "enunciado", "opciones": ["op A","op B","op C"], "correcta": 0 }';
 
-function construirPrompt(tarea, texto, materia, temario, desde, hasta) {
+function construirPrompt(tarea, texto, materia, temario, desde, hasta, nombresPdf) {
   const intro = [
     "Eres un profesor experto que ayuda a estudiantes de secundaria de Costa Rica",
     "a estudiar para un examen. La materia es: " + materia + ".",
     "Trabaja SOLO con el material entregado al final, en ESPAÑOL.",
-    "Devuelve ÚNICAMENTE un objeto JSON válido (sin texto adicional, sin markdown)."
+    "Devuelve ÚNICAMENTE un objeto JSON válido (sin texto adicional, sin markdown).",
+    "FÓRMULAS: si el material trae fórmulas, ecuaciones, unidades o expresiones matemáticas/científicas,",
+    "inclúyelas ESCRITAS EN LaTeX entre signos de dólar, por ejemplo $A = \\pi r^2$ o $v = \\frac{d}{t}$,",
+    "tanto en el resumen y los puntos como en las flashcards, preguntas y opciones. Usa $...$ para",
+    "las fórmulas en línea y no uses otros delimitadores. No escribas el signo $ para otra cosa."
   ];
+  if (nombresPdf && nombresPdf.length) {
+    intro.push("Además del texto, se adjuntan " + nombresPdf.length + " PDF (" + nombresPdf.join(", ") +
+      ") que forman parte del MATERIAL. Léelos completos como imágenes: incluye lo que aparece en fórmulas," +
+      " tablas, gráficos y dibujos con su explicación.");
+  }
   let reglas;
 
   if (tarea === "base") {
@@ -231,7 +249,7 @@ function construirPrompt(tarea, texto, materia, temario, desde, hasta) {
     ];
   }
 
-  const partes = intro.concat([""], reglas, ["", "MATERIAL DE ESTUDIO:", '"""', texto, '"""']);
+  const partes = intro.concat([""], reglas, ["", "MATERIAL DE ESTUDIO:", '"""', texto || "(el material está en los PDF adjuntos)", '"""']);
   if (tarea === "cobertura") partes.push('\nTABLA DE CONTENIDOS (temario a comparar):\n"""\n' + temario + '\n"""');
   return partes.join("\n");
 }

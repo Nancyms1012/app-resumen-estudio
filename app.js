@@ -19,6 +19,9 @@ const loading = document.getElementById("loading");
 const loadingText = document.getElementById("loading-text");
 const errorBox = document.getElementById("error-box");
 const contenido = document.getElementById("contenido");
+const chkVision = document.getElementById("chk-vision");
+const MATERIAS_VISION = ["matematicas", "ciencias"]; // materias con fórmulas: visión activada por defecto
+const MAX_BYTES_PDF = 15 * 1024 * 1024; // límite total de PDF enviados con visión
 
 const tabs = document.querySelectorAll(".tab");
 const panels = document.querySelectorAll(".panel");
@@ -181,6 +184,33 @@ async function extraerTexto(file) {
 // ===================================================================
 //  Llamada a la Function que usa Gemini
 // ===================================================================
+// Lee un archivo como base64 (sin el prefijo "data:...").
+function archivoABase64(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(String(fr.result).split(",")[1] || "");
+    fr.onerror = () => reject(new Error("No se pudo leer " + file.name));
+    fr.readAsDataURL(file);
+  });
+}
+
+// Fórmulas: la IA las escribe en LaTeX entre $...$ y aquí se dibujan con KaTeX.
+let renderMathPendiente = false;
+function renderMatematicas() {
+  if (renderMathPendiente || typeof renderMathInElement !== "function") return;
+  renderMathPendiente = true;
+  setTimeout(() => {
+    renderMathPendiente = false;
+    try {
+      renderMathInElement(document.getElementById("contenido"), {
+        delimiters: [{ left: "$$", right: "$$", display: true }, { left: "$", right: "$", display: false }],
+        throwOnError: false
+      });
+    } catch (e) { /* si KaTeX falla, se queda el texto con $ */ }
+  }, 60);
+}
+new MutationObserver(renderMatematicas).observe(contenido, { childList: true, subtree: true, characterData: true });
+
 // Una llamada a la Function (una "tarea" chica). Lanza Error con el motivo real si falla.
 async function llamarTarea(cuerpo) {
   const resp = await fetch("/api/generar", {
@@ -231,16 +261,19 @@ function textoDeExamenes(texto) {
 
 // Genera el contenido en varias llamadas chicas (resumen, preguntas nuevas, preguntas del examen
 // por tandas y cobertura). Así cada respuesta cabe en el límite de la IA y no se corta.
-async function generarConIA(texto, materia, temario) {
+async function generarConIA(texto, materia, temario, pdfs) {
+  pdfs = pdfs || [];
   const r = { resumen: "", puntos: [], flashcards: [], preguntasExamen: [], preguntasNuevas: [], cobertura: [], meta: null, avisos: [] };
   const examenTxt = textoDeExamenes(texto);
-  const pasos = 2 + (examenTxt ? 1 : 0) + (temario ? 1 : 0);
+  const pdfsExamen = pdfs.filter(p => /pr[aá]ctica|examen|prueba|simulacro/i.test(p.nombre));
+  const hayExamen = !!examenTxt || pdfsExamen.length > 0;
+  const pasos = 2 + (hayExamen ? 1 : 0) + (temario ? 1 : 0);
   let n = 0;
   const paso = (t) => mostrarCarga("🤖 Paso " + (++n) + " de " + pasos + ": " + t + "…");
 
   // 1) Resumen, puntos clave y flashcards (obligatorio).
   paso("generando resumen, puntos clave y flashcards");
-  const base = await conReintento(() => llamarTarea({ tarea: "base", texto, materia }));
+  const base = await conReintento(() => llamarTarea({ tarea: "base", texto, materia, pdfs }));
   r.resumen = base.resumen || "";
   r.puntos = base.puntos || [];
   r.flashcards = base.flashcards || [];
@@ -252,19 +285,19 @@ async function generarConIA(texto, materia, temario) {
   // 2) Preguntas nuevas de práctica.
   paso("creando preguntas nuevas de práctica");
   try {
-    const x = await conReintento(() => llamarTarea({ tarea: "nuevas", texto, materia }));
+    const x = await conReintento(() => llamarTarea({ tarea: "nuevas", texto, materia, pdfs }));
     r.preguntasNuevas = x.preguntasNuevas || [];
   } catch (e) {
     r.avisos.push("No se pudieron crear las preguntas nuevas: " + e.message);
   }
 
   // 3) Preguntas del examen, copiadas por tandas de 20.
-  if (examenTxt) {
+  if (hayExamen) {
     paso("copiando las preguntas del examen");
     const porNumero = {};
     let maxNum = 0;
     const pedir = async (desde, hasta) => {
-      const x = await conReintento(() => llamarTarea({ tarea: "examen", texto: examenTxt, materia, desde, hasta }));
+      const x = await conReintento(() => llamarTarea({ tarea: "examen", texto: examenTxt, materia, desde, hasta, pdfs: pdfsExamen }));
       let ultimo = 0;
       (x.preguntasExamen || []).forEach(p => {
         const num = parseInt(p.numero, 10);
@@ -302,7 +335,7 @@ async function generarConIA(texto, materia, temario) {
   if (temario) {
     paso("comparando con el temario");
     try {
-      const x = await conReintento(() => llamarTarea({ tarea: "cobertura", texto, materia, temario }));
+      const x = await conReintento(() => llamarTarea({ tarea: "cobertura", texto, materia, temario, pdfs }));
       r.cobertura = x.cobertura || [];
     } catch (e) {
       r.avisos.push("No se pudo comparar con el temario: " + e.message);
@@ -331,17 +364,28 @@ btnGenerar.addEventListener("click", async () => {
 
     // Extrae y combina el texto de todos los archivos.
     const partes = [];
+    const pdfs = []; // PDF que se envían como archivo para que la IA los lea con visión
+    let bytesPdf = 0;
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
       mostrarCarga("📖 Leyendo archivo " + (i + 1) + " de " + files.length + ": " + f.name + "…");
+      if (chkVision.checked && f.name.toLowerCase().endsWith(".pdf")) {
+        bytesPdf += f.size;
+        if (bytesPdf > MAX_BYTES_PDF) {
+          throw new Error("Los PDF pesan " + (bytesPdf / 1048576).toFixed(1) + " MB y con visión el máximo es 15 MB en total. " +
+            "Divide el PDF por unidades (o desmarca la lectura con visión, pero entonces las fórmulas pueden no salir).");
+        }
+        pdfs.push({ nombre: f.name, data: await archivoABase64(f) });
+        continue;
+      }
       const t = await extraerTexto(f);
       if (t && t.trim().length >= 20) {
         partes.push("===== DOCUMENTO: " + f.name + " =====\n" + t.trim());
       }
     }
 
-    if (partes.length === 0) {
-      throw new Error("No se pudo extraer texto de los archivos (¿son PDF escaneados como imagen?).");
+    if (partes.length === 0 && pdfs.length === 0) {
+      throw new Error("No se pudo extraer texto de los archivos (¿son PDF escaneados como imagen? Marca \"Leer los PDF con visión de la IA\").");
     }
 
     const textoCombinado = partes.join("\n\n");
@@ -350,7 +394,7 @@ btnGenerar.addEventListener("click", async () => {
     const temario = (temarioInput.value || "").trim();
 
     mostrarCarga("🤖 Generando resumen, flashcards y preguntas con IA…");
-    const resultado = await generarConIA(textoCombinado, materiaTexto, temario);
+    const resultado = await generarConIA(textoCombinado, materiaTexto, temario, pdfs);
 
     aplicarResultado(resultado);
     guardar(materiaValor, nombres, resultado);
@@ -358,7 +402,8 @@ btnGenerar.addEventListener("click", async () => {
     ultimoNombreArchivo = nombres;
 
     let estado = "✅ Generado a partir de: " + nombres;
-    if (resultado.meta) {
+    if (pdfs.length) estado += " · " + pdfs.length + " PDF leído(s) con visión de la IA (fórmulas incluidas).";
+    if (resultado.meta && resultado.meta.totalCaracteres > 0) {
       const m = resultado.meta;
       const procesados = (m.caracteresProcesados || 0).toLocaleString("es-CR");
       const total = (m.totalCaracteres || 0).toLocaleString("es-CR");
@@ -732,7 +777,9 @@ async function cargarMateria(materia) {
 }
 
 // Al cambiar de materia.
+chkVision.checked = MATERIAS_VISION.includes(materiaSelect.value);
 materiaSelect.addEventListener("change", async () => {
+  chkVision.checked = MATERIAS_VISION.includes(materiaSelect.value);
   limpiarError();
   nubeStatus.textContent = "";
   fileInput.value = "";
