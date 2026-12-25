@@ -76,9 +76,46 @@ export async function onRequestPost(context) {
     }
   };
 
+  // Respondemos enseguida con una respuesta en flujo y mandamos un espacio cada pocos segundos mientras la IA
+  // trabaja. Así Cloudflare no corta la conexión (error 524) cuando un lote de PDF tarda más de ~100 s.
+  // El JSON final llega al terminar; si hay error, viene con "_status".
+  const { readable, writable } = new TransformStream();
+  const w = writable.getWriter();
+  const enc = new TextEncoder();
+  const latido = setInterval(() => { w.write(enc.encode(" ")).catch(() => {}); }, 8000);
+  const trabajo = (async () => {
+    let status = 200, texto;
+    try {
+      const r = await ejecutar(apiKey, payload, tarea, totalCaracteres, recortado);
+      status = r.status;
+      texto = await r.text();
+    } catch (e) {
+      status = 500;
+      texto = JSON.stringify({ error: "Error interno: " + (e && e.message ? e.message : e) });
+    }
+    clearInterval(latido);
+    try {
+      const obj = JSON.parse(texto);
+      if (status !== 200) obj._status = status;
+      await w.write(enc.encode(JSON.stringify(obj)));
+    } catch {
+      await w.write(enc.encode(JSON.stringify({ error: "Respuesta inválida del servidor.", _status: 500 })));
+    }
+    await w.close();
+  })();
+  context.waitUntil(trabajo);
+  return new Response(readable, {
+    status: 200,
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }
+  });
+}
+
+// Llama a Gemini (con reintentos) y arma la parte pedida. Devuelve un Response JSON.
+async function ejecutar(apiKey, payload, tarea, totalCaracteres, recortado) {
   // Intenta cada modelo en orden; reintenta los errores temporales con espera creciente.
   let geminiResp = null;
   const detalles = [];
+  let ultimoEstado = 0, reintentarEn = 0;
 
   outer:
   for (const modelo of MODELOS) {
@@ -96,8 +133,16 @@ export async function onRequestPost(context) {
           geminiResp = r;
           break outer;
         }
-        await r.text();
+        const cuerpoError = await r.text();
+        ultimoEstado = r.status;
         detalles.push(modelo.replace("models/", "") + " intento " + intento + " → HTTP " + r.status);
+        if (r.status === 429) {
+          // Gemini indica cuánto esperar ("retryDelay": "23s"). Si es largo, se lo devolvemos a la app para que espere.
+          const m = cuerpoError.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/);
+          const seg = m ? Math.ceil(parseFloat(m[1])) : 20;
+          reintentarEn = Math.max(reintentarEn, seg);
+          if (seg > 10) break outer;
+        }
         if (REINTENTABLES.includes(r.status) && intento < 3) {
           // 429 (límite por minuto) necesita esperar más que un 502.
           const espera = (r.status === 429 ? 5000 : 800) * intento;
@@ -117,9 +162,12 @@ export async function onRequestPost(context) {
 
   if (!geminiResp) {
     return json({
-      error: "La IA está sobrecargada o rechazó la solicitud. Intenta de nuevo en unos segundos.",
-      detalle: detalles.join(" || ")
-    }, 502);
+      error: ultimoEstado === 429
+        ? "La IA llegó a su límite por minuto."
+        : "La IA está sobrecargada o rechazó la solicitud. Intenta de nuevo en unos segundos.",
+      detalle: detalles.join(" || "),
+      reintentarEn: reintentarEn
+    }, ultimoEstado === 429 ? 429 : 502);
   }
 
   const data = await geminiResp.json();

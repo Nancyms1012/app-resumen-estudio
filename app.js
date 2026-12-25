@@ -213,37 +213,55 @@ function renderMatematicas() {
 new MutationObserver(renderMatematicas).observe(contenido, { childList: true, subtree: true, characterData: true });
 
 // Una llamada a la Function (una "tarea" chica). Lanza Error con el motivo real si falla.
+// El servidor responde en flujo (con espacios de relleno) y manda el JSON al final; los errores traen "_status".
 async function llamarTarea(cuerpo) {
-  const resp = await fetch("/api/generar", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(cuerpo)
-  });
+  let resp;
+  try {
+    resp = await fetch("/api/generar", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cuerpo)
+    });
+  } catch (e) {
+    throw new Error("Sin conexión con el servidor. Revisa tu internet e intenta de nuevo.");
+  }
 
-  // Leemos como texto primero para poder mostrar el motivo real aunque no sea JSON.
   const raw = await resp.text();
   let data = {};
   try { data = JSON.parse(raw); } catch { /* la respuesta no fue JSON */ }
 
-  if (!resp.ok) {
-    let msg = data.error || ("Error al generar (HTTP " + resp.status + ").");
+  const estado = data._status || (resp.ok ? 200 : resp.status);
+  if (estado !== 200 || (data.error && !data.tarea)) {
+    let msg = data.error || ("Error al generar (HTTP " + estado + ").");
     if (data.detalle) msg += " (" + data.detalle + ")";
     else if (!data.error) {
-      msg = "La IA está sobrecargada en este momento (error " + resp.status +
+      msg = "La IA está sobrecargada en este momento (error " + estado +
         "). Espera unos segundos e intenta de nuevo.";
     }
-    throw new Error(msg);
+    const err = new Error(msg);
+    err.espera = data.reintentarEn || 0;
+    err.estado = estado;
+    throw err;
   }
   return data;
 }
 
-// Reintenta una vez más (con pausa) si la IA falló por sobrecarga temporal.
+// Reintenta si la IA falló por sobrecarga o por su límite por minuto (espera lo que ella pida).
 async function conReintento(fn) {
-  try { return await fn(); }
-  catch (e) {
-    await new Promise(r => setTimeout(r, 4000));
-    return await fn();
+  let ultimo;
+  for (let intento = 1; intento <= 4; intento++) {
+    try { return await fn(); }
+    catch (e) {
+      ultimo = e;
+      if (intento === 4 || e.estado === 400 || e.estado === 413) break;
+      const seg = e.espera ? Math.min(e.espera + 3, 70) : 4 * intento;
+      for (let t = seg; t > 0; t--) {
+        if (e.espera) mostrarCarga("⏳ La IA pidió una pausa (límite por minuto). Reintentando en " + t + " s…");
+        await new Promise(r => setTimeout(r, 1000));
+      }
+    }
   }
+  throw ultimo;
 }
 
 // Devuelve solo los documentos que parecen un examen o práctica (por el nombre del archivo).
@@ -261,8 +279,8 @@ function textoDeExamenes(texto) {
 }
 
 const RE_EXAMEN = /pr[aá]ctica|examen|prueba|simulacro/i;
-const MAX_BYTES_LOTE = 12 * 1024 * 1024;   // peso máximo de PDF por llamada a la IA (con varios archivos se hacen lotes)
-const MAX_ARCHIVOS_LOTE = 5;
+const MAX_BYTES_LOTE = 8 * 1024 * 1024;    // peso máximo de PDF por llamada a la IA (con varios archivos se hacen lotes)
+const MAX_ARCHIVOS_LOTE = 3;
 
 // Une los PDF en lotes de ~12 MB / 5 archivos para que cada llamada a la IA sea manejable.
 function armarLotes(files, textoCombinado) {

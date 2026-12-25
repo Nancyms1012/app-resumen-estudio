@@ -51,6 +51,9 @@ Casilla "Leer los PDF con visión de la IA" (`#chk-vision`, activada sola en Mat
 ## Muchos archivos (lotes)
 Con visión, los PDF se agrupan en lotes (`armarLotes`: ≤12 MB y ≤5 archivos por lote; máx. 15 MB por archivo). Cada lote corre `base`, `nuevas` (8-10), `formulas` y `cobertura`; el resultado se junta (resumen con encabezado "ARCHIVOS: …", fórmulas sin repetir, cobertura con el mejor estado por tema). Los PDF cuyo nombre incluye examen/práctica/prueba/simulacro van además a la tarea `examen` (máx. 18 MB). Si un lote falla, se avisa y se sigue con los demás.
 
+## Límites de la IA (429/524)
+`/api/generar` responde en flujo: manda un espacio cada 8 s mientras Gemini trabaja (evita el 524 de Cloudflare a los ~100 s) y al final el JSON; los errores llegan con `_status` (HTTP 200 real). En 429 el servidor lee `retryDelay` de Gemini y lo devuelve como `reintentarEn`; `conReintento` (app.js) espera ese tiempo (máx. 70 s, hasta 4 intentos) con cuenta regresiva. Lotes de PDF: ≤8 MB y ≤3 archivos.
+
 ## Botones extra
 - "🧮 Solo fórmulas" (`#btn-solo-formulas`, solo Matemáticas/Ciencias): vuelve a leer los archivos y agrega únicamente el tab Fórmulas al resultado ya guardado (conserva resumen, preguntas, etc.); luego hay que "Guardar en la nube".
 - "👁 Ver respuestas" en Preguntas: marca la respuesta correcta de todas sin contestar (Calificar también las muestra).
