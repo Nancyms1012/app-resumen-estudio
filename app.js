@@ -238,6 +238,12 @@ async function llamarTarea(cuerpo) {
       msg = "La IA está sobrecargada en este momento (error " + estado +
         "). Espera unos segundos e intenta de nuevo.";
     }
+    if (estado === 429 && data.reintentarEn > 120) {
+      const h = Math.round(data.reintentarEn / 360) / 10;
+      msg = "Se agotó la cuota gratuita de la IA (Gemini). Podrás generar de nuevo en unas " + h + " horas, " +
+        "o puedes activar la facturación de la API key en Google AI Studio para quitar el límite." +
+        (data.detalle ? " (" + data.detalle + ")" : "");
+    }
     const err = new Error(msg);
     err.espera = data.reintentarEn || 0;
     err.estado = estado;
@@ -253,7 +259,7 @@ async function conReintento(fn) {
     try { return await fn(); }
     catch (e) {
       ultimo = e;
-      if (intento === 4 || e.estado === 400 || e.estado === 413) break;
+      if (intento === 4 || e.estado === 400 || e.estado === 413 || e.espera > 120) break; // cuota diaria: no sirve esperar
       const seg = e.espera ? Math.min(e.espera + 3, 70) : 4 * intento;
       for (let t = seg; t > 0; t--) {
         if (e.espera) mostrarCarga("⏳ La IA pidió una pausa (límite por minuto). Reintentando en " + t + " s…");

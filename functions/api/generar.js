@@ -135,7 +135,9 @@ async function ejecutar(apiKey, payload, tarea, totalCaracteres, recortado) {
         }
         const cuerpoError = await r.text();
         ultimoEstado = r.status;
-        detalles.push(modelo.replace("models/", "") + " intento " + intento + " → HTTP " + r.status);
+        detalles.push(modelo.replace("models/", "") + " intento " + intento + " → HTTP " + r.status +
+          (r.status === 429 ? " " + (cuerpoError.match(/"quotaMetric"\s*:\s*"([^"]+)"/) || ["", ""])[1] +
+            " " + (cuerpoError.match(/"quotaId"\s*:\s*"([^"]+)"/) || ["", ""])[1] : ""));
         if (r.status === 429) {
           // Gemini indica cuánto esperar ("retryDelay": "23s"). Si es largo, se lo devolvemos a la app para que espere.
           const m = cuerpoError.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/);
