@@ -464,3 +464,5 @@ body {
 .formula-eq { font-size: 1.15rem; overflow-x: auto; padding: 4px 0; }
 .formula-var, .formula-uso { color: #475569; font-size: 0.9rem; }
 .vision-opt { display: block; margin: 10px 0 4px; font-size: 0.9rem; color: #334155; }
+
+.respuesta-nota { margin-top: 6px; font-size: 0.9rem; font-weight: 600; color: #15803d; }

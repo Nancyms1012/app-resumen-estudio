@@ -430,6 +430,37 @@ async function generarConIA(lotes, materia, temario, conFormulas, examenPdfs) {
   return r;
 }
 
+// Lee los archivos: los PDF (con visión) quedan para enviarse por lotes y el resto se convierte en texto.
+async function prepararArchivos(files) {
+  const partes = [];
+  const pdfFiles = [];
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    if (chkVision.checked && f.name.toLowerCase().endsWith(".pdf")) {
+      if (f.size > MAX_BYTES_PDF) {
+        throw new Error("«" + f.name + "» pesa " + (f.size / 1048576).toFixed(1) + " MB y con visión el máximo por archivo es 15 MB. " +
+          "Divídelo por unidades.");
+      }
+      pdfFiles.push(f);
+      continue;
+    }
+    mostrarCarga("📖 Leyendo archivo " + (i + 1) + " de " + files.length + ": " + f.name + "…");
+    const t = await extraerTexto(f);
+    if (t && t.trim().length >= 20) {
+      partes.push("===== DOCUMENTO: " + f.name + " =====\n" + t.trim());
+    }
+  }
+  if (partes.length === 0 && pdfFiles.length === 0) {
+    throw new Error("No se pudo extraer texto de los archivos (¿son PDF escaneados como imagen? Marca \"Leer los PDF con visión de la IA\").");
+  }
+  return {
+    lotes: armarLotes(pdfFiles, partes.join("\n\n")),
+    examenPdfs: pdfFiles.filter(f => RE_EXAMEN.test(f.name)),
+    pdfFiles,
+    nombres: files.map(f => f.name).join(", ")
+  };
+}
+
 // ===================================================================
 //  Botón Generar
 // ===================================================================
@@ -448,34 +479,7 @@ btnGenerar.addEventListener("click", async () => {
     btnGenerar.disabled = true;
     contenido.style.display = "none";
 
-    // Separa: PDF para leer con visión (se envían por lotes) y el resto, que se lee como texto.
-    const partes = [];
-    const pdfFiles = [];
-    for (let i = 0; i < files.length; i++) {
-      const f = files[i];
-      if (chkVision.checked && f.name.toLowerCase().endsWith(".pdf")) {
-        if (f.size > MAX_BYTES_PDF) {
-          throw new Error("«" + f.name + "» pesa " + (f.size / 1048576).toFixed(1) + " MB y con visión el máximo por archivo es 15 MB. " +
-            "Divídelo por unidades.");
-        }
-        pdfFiles.push(f);
-        continue;
-      }
-      mostrarCarga("📖 Leyendo archivo " + (i + 1) + " de " + files.length + ": " + f.name + "…");
-      const t = await extraerTexto(f);
-      if (t && t.trim().length >= 20) {
-        partes.push("===== DOCUMENTO: " + f.name + " =====\n" + t.trim());
-      }
-    }
-
-    if (partes.length === 0 && pdfFiles.length === 0) {
-      throw new Error("No se pudo extraer texto de los archivos (¿son PDF escaneados como imagen? Marca \"Leer los PDF con visión de la IA\").");
-    }
-
-    const textoCombinado = partes.join("\n\n");
-    const nombres = files.map(f => f.name).join(", ");
-    const lotes = armarLotes(pdfFiles, textoCombinado);
-    const examenPdfs = pdfFiles.filter(f => RE_EXAMEN.test(f.name));
+    const { lotes, examenPdfs, pdfFiles, nombres } = await prepararArchivos(files);
 
     const temario = (temarioInput.value || "").trim();
 
@@ -916,3 +920,82 @@ materiaSelect.addEventListener("change", async () => {
 //  Inicio: cargar la materia inicial (nube o respaldo local)
 // ===================================================================
 cargarMateria(materiaSelect.value);
+
+
+// ===================================================================
+//  Solo fórmulas: agrega el tab Fórmulas al contenido ya generado, sin rehacer lo demás
+// ===================================================================
+const btnSoloFormulas = document.getElementById("btn-solo-formulas");
+function actualizarBotonFormulas() {
+  btnSoloFormulas.hidden = !MATERIAS_FORMULAS.includes(materiaSelect.value);
+}
+materiaSelect.addEventListener("change", actualizarBotonFormulas);
+actualizarBotonFormulas();
+
+btnSoloFormulas.addEventListener("click", async () => {
+  limpiarError();
+  if (archivos.length === 0) {
+    mostrarError("Agrega los archivos de esta materia y vuelve a tocar \"Solo fórmulas\".");
+    return;
+  }
+  const materiaValor = materiaSelect.value;
+  const materiaTexto = materiaSelect.options[materiaSelect.selectedIndex].text;
+  try {
+    btnGenerar.disabled = true;
+    btnSoloFormulas.disabled = true;
+    const { lotes, nombres } = await prepararArchivos(archivos.slice());
+    const vistas = new Set(), formulas = [];
+    let fallos = 0;
+    for (let i = 0; i < lotes.length; i++) {
+      mostrarCarga("🧮 Armando fórmulas (lote " + (i + 1) + " de " + lotes.length + ")…");
+      try {
+        const pdfs = await pdfsDeLote(lotes[i].files);
+        const x = await conReintento(() => llamarTarea({ tarea: "formulas", texto: lotes[i].texto, materia: materiaTexto, pdfs }));
+        (x.formulas || []).forEach(f => {
+          const k = limpiarLatex(f.formula).replace(/\s+/g, "");
+          if (k && !vistas.has(k)) { vistas.add(k); formulas.push(f); }
+        });
+      } catch (e) { fallos++; }
+    }
+    ocultarCarga();
+    if (!formulas.length) {
+      mostrarError(fallos ? "No se pudieron armar las fórmulas (falló la IA en " + fallos + " lote(s)). Intenta de nuevo." :
+        "La IA no encontró fórmulas en estos archivos. Revisa que esté marcada la casilla de lectura con visión.");
+      return;
+    }
+    const resultado = Object.assign({ resumen: "", puntos: [], flashcards: [], preguntasExamen: [], preguntasNuevas: [], cobertura: [] },
+      ultimoResultado || {}, { formulas });
+    ultimoResultado = resultado;
+    ultimoNombreArchivo = ultimoNombreArchivo || nombres;
+    guardar(materiaValor, ultimoNombreArchivo, resultado);
+    aplicarResultado(resultado);
+    contenido.style.display = "";
+    document.getElementById("tab-formulas").click();
+    fileStatus.textContent = "✅ Fórmulas agregadas (" + formulas.length + "). Lo demás quedó igual. Toca «Guardar en la nube» para que tu hijo las vea." +
+      (fallos ? " ⚠ Falló la IA en " + fallos + " lote(s): puede faltar alguna fórmula." : "");
+  } catch (e) {
+    ocultarCarga();
+    mostrarError(e.message);
+  } finally {
+    btnGenerar.disabled = false;
+    btnSoloFormulas.disabled = false;
+  }
+});
+
+// ===================================================================
+//  Ver las respuestas correctas sin contestar
+// ===================================================================
+document.getElementById("quiz-ver-respuestas").addEventListener("click", () => {
+  if (!PREGUNTAS.length) return;
+  PREGUNTAS.forEach((p, i) => {
+    const div = quizForm.querySelector('.pregunta[data-index="' + i + '"]');
+    if (!div) return;
+    div.querySelectorAll(".opcion").forEach(o => o.classList.remove("correcta", "incorrecta"));
+    const c = typeof p.correcta === "number" ? p.correcta : 0;
+    const op = div.querySelectorAll(".opcion")[c];
+    if (op) op.classList.add("correcta");
+    let nota = div.querySelector(".respuesta-nota");
+    if (!nota) { nota = document.createElement("div"); nota.className = "respuesta-nota"; div.appendChild(nota); }
+    nota.textContent = "✔ Respuesta correcta: " + String.fromCharCode(65 + c);
+  });
+});
