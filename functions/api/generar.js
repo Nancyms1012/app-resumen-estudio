@@ -9,7 +9,10 @@
 const MODELOS = [
   "models/gemini-flash-latest",
   "models/gemini-2.5-flash",
-  "models/gemini-3.5-flash"
+  "models/gemini-3.5-flash",
+  // Modelos "lite": menos potentes pero con cupo diario mayor; sirven de respaldo si se agotan los demás.
+  "models/gemini-flash-lite-latest",
+  "models/gemini-3.1-flash-lite"
 ];
 
 // Límite de caracteres del texto que enviamos al modelo.
@@ -115,7 +118,8 @@ async function ejecutar(apiKey, payload, tarea, totalCaracteres, recortado) {
   // Intenta cada modelo en orden; reintenta los errores temporales con espera creciente.
   let geminiResp = null;
   const detalles = [];
-  let ultimoEstado = 0, reintentarEn = 0;
+  let ultimoEstado = 0;
+  const esperas = [];
 
   outer:
   for (const modelo of MODELOS) {
@@ -142,8 +146,8 @@ async function ejecutar(apiKey, payload, tarea, totalCaracteres, recortado) {
           // Gemini indica cuánto esperar ("retryDelay": "23s"). Si es largo, se lo devolvemos a la app para que espere.
           const m = cuerpoError.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/);
           const seg = m ? Math.ceil(parseFloat(m[1])) : 20;
-          reintentarEn = Math.max(reintentarEn, seg);
-          if (seg > 10) break outer;
+          esperas.push(seg);
+          if (seg > 10) break; // cada modelo tiene su propia cuota: probamos el siguiente
         }
         if (REINTENTABLES.includes(r.status) && intento < 3) {
           // 429 (límite por minuto) necesita esperar más que un 502.
@@ -168,7 +172,7 @@ async function ejecutar(apiKey, payload, tarea, totalCaracteres, recortado) {
         ? "La IA llegó a su límite por minuto."
         : "La IA está sobrecargada o rechazó la solicitud. Intenta de nuevo en unos segundos.",
       detalle: detalles.join(" || "),
-      reintentarEn: reintentarEn
+      reintentarEn: esperas.length ? Math.min.apply(null, esperas) : 0
     }, ultimoEstado === 429 ? 429 : 502);
   }
 
